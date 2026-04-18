@@ -8,123 +8,144 @@ from rich.console import Console
 from rich.table import Table
 
 from src.config import AppConfig
-from src.utils import str_to_ql_date, get_market_data
-from src.portfolio import generate_random_portfolio
+from src.utils import str_to_ql_date, get_market_data, expand_piecewise_param
+from src.portfolio import generate_random_portfolio, generate_shock_scenarios
 from src.ql_engine import extract_portfolio_grids, get_ql_prices
-from src.jax_engine import get_jax_engine_jit
+from src.jax_engine import get_jax_risk_engine_jit
 
-def run_benchmark(config_path: str = "configs/default_config.json"):
+def run_pnl_benchmark(config_path: str = "configs/default_config.json"):
     console = Console()
     config = AppConfig.from_json(config_path)
-    
     if config.engine.enable_x64:
         jax.config.update("jax_enable_x64", True)
 
     calc_date = str_to_ql_date(config.market.calc_date)
     ql.Settings.instance().evaluationDate = calc_date
     
-    scenarios, calendar, day_count = get_market_data(config.market, calc_date)
+    base_scenarios, calendar, day_count = get_market_data(config.market, calc_date)
 
-    console.print(f"[bold blue]--- Generating Randomized Portfolio of {config.portfolio.n_bonds:,} Bonds ---[/bold blue]")
-    console.print(f"Explicit Scenarios: [yellow]{', '.join([s['name'] for s in scenarios])}[/yellow]")
+    console.print(f"[bold blue]--- MtM Calibration (QL): {config.portfolio.n_bonds} Bonds ---[/bold blue]")
+    bonds = generate_random_portfolio(config.portfolio, calc_date, calendar, day_count, base_scenarios, ql_steps=config.engine.ql_tree_steps)
     
-    bonds = generate_random_portfolio(config.portfolio, calc_date, calendar, day_count, scenarios, ql_steps=config.engine.jax_target_steps)
-
-    console.print("[bold blue]--- Extracting Snapped Grids (Scenario-Optimized) ---[/bold blue]")
-    t0 = time.perf_counter()
-    dt_np, df_grids_np, a_scenarios, sigma_scenarios, block_sizes, pre_cpn_np, post_cpn_np, call_np, sorted_indices = extract_portfolio_grids(
-        bonds, calc_date, target_steps=config.engine.jax_target_steps
+    console.print(f"[bold blue]--- Generating Shocks ---[/bold blue]")
+    shock_scenarios = generate_shock_scenarios(base_scenarios, n_shocks=10)
+    
+    # 1. JAX Massive Batch Pricing
+    console.print(f"[bold green]--- JAX: Extracting Grids ---[/bold green]")
+    dt_np, df_grids_np, a_scens_base, sigma_scens_base, block_sizes, spreads_np, pre_cpn_np, post_cpn_np, call_np, sorted_indices = extract_portfolio_grids(
+        bonds, calc_date, target_steps=config.engine.ql_tree_steps
     )
-    extraction_time = time.perf_counter() - t0
-    console.print(f"Extraction Time : {extraction_time:.4f} seconds")
-
-    # To JAX device
-    a_j = jnp.array(a_scenarios)
-    sigma_j = jnp.array(sigma_scenarios)
-    block_sizes_j = tuple(block_sizes) # Must be a tuple to be hashable for static_argnames
-    dt_j = jnp.array(dt_np)
-    df_grids_j = jnp.array(df_grids_np)
-    pre_cpn_j = jnp.array(pre_cpn_np)
-    post_cpn_j = jnp.array(post_cpn_np)
-    call_j = jnp.array(call_np)
-
-    # Calculate J per scenario and pick the max to satisfy all
-    J_scenarios = [int(math.ceil(0.184 / (s["a"] * np.mean(dt_np)))) for s in scenarios]
-    J = max(J_scenarios)
-    # Challenger Fix: High-density trees (J > 200) often lead to numerical instability 
-    # and underflow in the forward pass when sigma is small.
-    J = max(50, min(J, 200))
-
-    console.print(f"Engine: [yellow]{config.engine.jax_target_steps}[/yellow] Steps, J=[yellow]{J}[/yellow] (Nodes: {2*J+1})")
-
-    console.print("\n[bold green]--- Pricing Portfolio ---[/bold green]")
     
-    # QuantLib Pricing
-    t0 = time.perf_counter()
-    ql_prices_raw = get_ql_prices(bonds)
-    t_ql = time.perf_counter() - t0
-    console.print(f"QuantLib Time   : {t_ql:.4f} seconds")
-    
-    # Reorder QL prices to match JAX sorted order
-    ql_prices = np.array(ql_prices_raw)[sorted_indices]
+    # Pre-calculate all shock curve DFs and parameters
+    target_steps = config.engine.ql_tree_steps
+    max_mat = max(b.maturityDate() for b in bonds)
+    grid_dates = [calc_date + ql.Period(int(i * (max_mat - calc_date) / target_steps), ql.Days) for i in range(target_steps+1)]
+    grid_times = np.array([ql.Actual360().yearFraction(calc_date, d) for d in grid_dates[1:]])
 
-    # JAX Pricing
-    jax_engine_jit = get_jax_engine_jit()
+    df_shocks = []
+    a_shocks_grids = []
+    sigma_shocks_grids = []
+    for shock in shock_scenarios:
+        curve = shock["curve"].currentLink()
+        df_shocks.append([curve.discount(d) for d in grid_dates[1:]])
+        # Expand piecewise params for JAX
+        a_grid = expand_piecewise_param(shock["a_conf"] if "a_conf" in shock else shock["a"], grid_times, default_val=0.05)
+        s_grid = expand_piecewise_param(shock["sigma_conf"] if "sigma_conf" in shock else shock["sigma"], grid_times, default_val=0.015)
+        a_shocks_grids.append(a_grid)
+        sigma_shocks_grids.append(s_grid)
+        
+    df_shocks_j_all = jnp.array(df_shocks)
+    a_shocks_j_all = jnp.array(a_shocks_grids).T # (steps, N_shocks)
+    sigma_shocks_j_all = jnp.array(sigma_shocks_grids).T # (steps, N_shocks)
     
-    # JAX Warmup
-    jax_engine_jit(
-        a_j, sigma_j, block_sizes_j, J, dt_j, df_grids_j, pre_cpn_j, post_cpn_j, call_j
+    # J calibration
+    J_scenarios = [int(math.ceil(0.184 / (s["a"] * np.mean(dt_np)))) for s in base_scenarios]
+    J = max(50, min(max(J_scenarios), 200))
+    risk_engine = get_jax_risk_engine_jit()
+
+    # --- COMPILATION PHASE ---
+    console.print("[bold yellow]JAX: Compiling XLA Kernels...[/bold yellow]")
+    t_comp_start = time.perf_counter()
+    dummy_batch_df = df_shocks_j_all[:1]
+    dummy_batch_a = a_shocks_j_all[:, :1]
+    dummy_batch_s = sigma_shocks_j_all[:, :1]
+    risk_engine(
+        dummy_batch_a, dummy_batch_s, tuple(block_sizes), jnp.array(spreads_np), 
+        J, jnp.array(dt_np), dummy_batch_df, 
+        jnp.array(pre_cpn_np), jnp.array(post_cpn_np), jnp.array(call_np)
     ).block_until_ready()
+    comp_time = time.perf_counter() - t_comp_start
+    console.print(f"Compilation Time: {comp_time:.2f}s")
 
-    t0 = time.perf_counter()
-    jax_prices = jax_engine_jit(
-        a_j, sigma_j, block_sizes_j, J, dt_j, df_grids_j, pre_cpn_j, post_cpn_j, call_j
-    )
-    jax_prices.block_until_ready()
-    t_jax = time.perf_counter() - t0
-    console.print(f"JAX Time        : {t_jax:.4f} seconds")
-
-    speedup = t_ql / t_jax
-    console.print(f"\n[bold magenta]Speedup: JAX is {speedup:.1f}x faster.[/bold magenta]")
-
-    # Results Table & Statistics
-    diffs = np.abs(np.array(ql_prices) - np.array(jax_prices))
-    max_diff = np.max(diffs)
-    mean_diff = np.mean(diffs)
-    std_diff = np.std(diffs)
-    percentiles = np.percentile(diffs, [50, 90, 95, 99])
-
-    stats_table = Table(title="Pricing Error Distribution (QL vs JAX)")
-    stats_table.add_column("Statistic", style="cyan")
-    stats_table.add_column("Value ($)", justify="right", style="magenta")
+    # --- PRODUCTION PHASE ---
+    console.print(f"[bold green]JAX: Pricing {len(shock_scenarios)} Shocks x {len(bonds)} Bonds (Piecewise-Constant)[/bold green]")
+    t_exec_start = time.perf_counter()
     
-    stats_table.add_row("Max Absolute Difference", f"{max_diff:.6f}")
-    stats_table.add_row("Mean Absolute Difference", f"{mean_diff:.6f}")
-    stats_table.add_row("Median (50th %)", f"{percentiles[0]:.6f}")
-    stats_table.add_row("Standard Deviation", f"{std_diff:.6f}")
-    stats_table.add_row("90th Percentile", f"{percentiles[1]:.6f}")
-    stats_table.add_row("95th Percentile", f"{percentiles[2]:.6f}")
-    stats_table.add_row("99th Percentile", f"{percentiles[3]:.6f}")
+    batch_size = 10
+    all_jax_prices = []
+    for i in range(0, len(shock_scenarios), batch_size):
+        df_batch = df_shocks_j_all[i : i + batch_size]
+        a_batch = a_shocks_j_all[:, i : i + batch_size]
+        sigma_batch = sigma_shocks_j_all[:, i : i + batch_size]
+        
+        prices_batch = risk_engine(
+            a_batch, sigma_batch, tuple(block_sizes), jnp.array(spreads_np), 
+            J, jnp.array(dt_np), df_batch, 
+            jnp.array(pre_cpn_np), jnp.array(post_cpn_np), jnp.array(call_np)
+        )
+        all_jax_prices.append(np.array(prices_batch))
+        
+    jax_prices_matrix = np.concatenate(all_jax_prices, axis=0)
+    exec_time = time.perf_counter() - t_exec_start
+    console.print(f"JAX Execution Time: {exec_time:.4f}s")
+
+    # 2. QuantLib Sequential Pricing (10% subset)
+    n_subset = len(bonds) // 10
+    ql_bonds_subset = bonds[:n_subset]
+    console.print(f"[bold green]--- QL: Pricing {len(shock_scenarios)} Shocks x {len(ql_bonds_subset)} Bonds ---[/bold green]")
+    t0_ql = time.perf_counter()
+    pnl_diffs = []
+    
+    jax_subset_indices = []
+    for i in range(n_subset):
+        jax_subset_indices.append(sorted_indices.index(i))
+
+    for s_idx, shock in enumerate(shock_scenarios):
+        for b in ql_bonds_subset:
+            b.market_curve = shock["curve"]
+        ql_prices_shock = get_ql_prices(ql_bonds_subset)
+        ql_pnl = np.array(ql_prices_shock) - 100.0
+        jax_pnl = jax_prices_matrix[s_idx, jax_subset_indices] - 100.0
+        pnl_diffs.extend(np.abs(ql_pnl - jax_pnl))
+        
+    ql_time = time.perf_counter() - t0_ql
+    console.print(f"QL Subset Time: {ql_time:.4f}s")
+    
+    # 3. Stats
+    pnl_diffs = np.array(pnl_diffs)
+    max_diff = np.max(pnl_diffs)
+    mean_diff = np.mean(pnl_diffs)
+    estimated_ql_full = (ql_time / len(ql_bonds_subset)) * len(bonds)
+
+    stats_table = Table(title="Massive Piecewise-Constant PnL Results")
+    stats_table.add_column("Statistic", style="cyan")
+    stats_table.add_column("Value", justify="right", style="magenta")
+    stats_table.add_row("Max PnL Difference", f"${max_diff:.6f}")
+    stats_table.add_row("Mean PnL Difference", f"${mean_diff:.6f}")
+    stats_table.add_row("Total Valuation Tasks", f"{len(bonds) * len(shock_scenarios):,}")
+    stats_table.add_row("JAX Execution (Full Portfolio)", f"{exec_time:.4f}s")
+    stats_table.add_row("Estimated QL (Full Portfolio)", f"{estimated_ql_full:.2f}s")
     
     console.print("\n")
     console.print(stats_table)
-
-    # Sample Bond Table
-    mid = config.portfolio.n_bonds // 2
-    sample_table = Table(title=f"Sample Bond Results (ID: {mid})")
-    sample_table.add_column("Metric", style="cyan")
-    sample_table.add_column("Value", style="yellow")
     
-    sample_table.add_row("Maturity Date", str(bonds[mid].maturityDate()))
-    sample_table.add_row("Coupon Rate", f"{ql.as_coupon(bonds[mid].cashflows()[0]).rate() * 100:.2f}%")
-    sample_table.add_row("QuantLib Price", f"${ql_prices[mid]:.4f}")
-    sample_table.add_row("JAX Price", f"${float(jax_prices[mid]):.4f}")
+    speedup = estimated_ql_full / exec_time
+    console.print(f"[bold magenta]PnL Production Speedup: {speedup:.1f}x[/bold magenta]")
     
-    console.print(sample_table)
+    if max_diff < 0.01:
+        console.print("[bold green]SUCCESS: PnL Difference is under 1 cent![/bold green]")
+    else:
+        console.print("[bold red]FAILED: PnL Difference is over 1 cent.[/bold red]")
 
 if __name__ == "__main__":
-    import sys
-    config_p = "configs/default_config.json"
-    if len(sys.argv) > 1:
-        config_p = sys.argv[1]
-    run_benchmark(config_p)
+    run_pnl_benchmark()

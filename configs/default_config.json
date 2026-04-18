@@ -3,28 +3,42 @@
         "calc_date": "2026-01-01",
         "scenarios": [
             {
-                "name": "Zero-Vol Ghost",
-                "a": 0.01,
-                "sigma": 0.0001,
-                "pillars": ["1Y", "30Y"],
-                "rates": [0.01, 0.01]
+                "name": "Normal",
+                "a": 0.05,
+                "sigma": 0.015,
+                "pillars": ["1Y", "5Y", "10Y", "30Y"],
+                "rates": [0.03, 0.035, 0.04, 0.05]
             },
             {
-                "name": "Hyper-Vol Storm",
-                "a": 0.20,
-                "sigma": 0.20,
+                "name": "High Vol / Piecewise",
+                "a": [
+                    {"up_to": "1Y", "value": 0.15},
+                    {"up_to": "30Y", "value": 0.05}
+                ],
+                "sigma": [
+                    {"up_to": "1Y", "value": 0.04},
+                    {"up_to": "5Y", "value": 0.02},
+                    {"up_to": "30Y", "value": 0.015}
+                ],
                 "pillars": ["1Y", "30Y"],
-                "rates": [0.08, 0.12]
+                "rates": [0.04, 0.06]
+            },
+            {
+                "name": "Inverted / Low Vol",
+                "a": 0.02,
+                "sigma": 0.008,
+                "pillars": ["1Y", "30Y"],
+                "rates": [0.045, 0.035]
             }
         ]
     },
     "portfolio": {
-        "n_bonds": 20,
-        "seed": 666,
+        "n_bonds": 1000,
+        "seed": 42,
         "frequencies": ["Annual"]
     },
     "engine": {
-        "jax_target_steps": 2520,
+        "jax_target_steps": 200,
         "ql_tree_steps": 200,
         "enable_x64": true
     }

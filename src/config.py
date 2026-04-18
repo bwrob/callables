@@ -7,12 +7,19 @@ class Frequency(str, Enum):
     SEMIANNUAL = "Semiannual"
     QUARTERLY = "Quarterly"
 
+from typing import List, Optional, Union, Dict
+
+class PiecewiseParam(BaseModel):
+    up_to: str # e.g. "1Y", "5Y"
+    value: float
+
 class ScenarioConfig(BaseModel):
-    name: str = Field(..., description="Scenario name (e.g. 'High Vol', 'Low Rate')")
-    a: float = Field(default=0.10)
-    sigma: float = Field(default=0.015)
-    pillars: List[str] = Field(default=["1M", "3M", "6M", "1Y", "2Y", "5Y", "10Y", "20Y", "30Y"])
-    rates: List[float] = Field(default=[0.02, 0.022, 0.025, 0.03, 0.035, 0.04, 0.045, 0.05, 0.055])
+    name: str
+    # a and sigma can be constant (float) or piecewise (list)
+    a: Union[float, List[PiecewiseParam]] = 0.05
+    sigma: Union[float, List[PiecewiseParam]] = 0.015
+    pillars: List[str] = Field(default=["1Y", "30Y"])
+    rates: List[float] = Field(default=[0.03, 0.05])
 
 class MarketConfig(BaseModel):
     calc_date: str = Field(default="2026-01-01")
