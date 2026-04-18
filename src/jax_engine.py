@@ -11,11 +11,12 @@ def hw_tree_jax_portfolio(
     j_arr = jnp.arange(-J, J + 1)
     dt_base = jnp.mean(dt_grid)
     
-    # Shared dx based on average of all scenario sigmas
-    dx = jnp.mean(sigma_scenarios) * jnp.sqrt(3 * dt_base)
-    x_arr = j_arr * dx
+    # --- CHALLENGER FIX: INDEPENDENT SPATIAL GRIDS ---
+    # dx is now a vector (N_scenarios,)
+    dx_scenarios = sigma_scenarios * jnp.sqrt(3 * dt_base)
+    # x_arr is now a matrix (N_scenarios, M)
+    x_arr_scenarios = j_arr[None, :] * dx_scenarios[:, None]
 
-    # scenario_block_sizes is passed as a static tuple
     scenario_block_sizes_arr = jnp.array(scenario_block_sizes)
     scenario_ends = jnp.cumsum(scenario_block_sizes_arr)
     scenario_starts = scenario_ends - scenario_block_sizes_arr
@@ -24,7 +25,7 @@ def hw_tree_jax_portfolio(
     def forward_step(Q_curr, step_data):
         dt_i, df_target_next_vec = step_data
 
-        def get_prob_and_alpha(a, sigma, df_target_next, Q_bond):
+        def get_prob_and_alpha(a, sigma, dx, x_arr_bond, df_target_next, Q_bond):
             expected_index = j_arr * jnp.exp(-a * dt_i)
             k_arr = jnp.clip(jnp.round(expected_index).astype(jnp.int32), -J + 1, J - 1)
             eta = expected_index - k_arr
@@ -32,14 +33,16 @@ def hw_tree_jax_portfolio(
             row_idx = jnp.arange(M)
             col_m = k_arr + J
             P = jnp.zeros((M, M)).at[row_idx, col_m+1].set(p_u).at[row_idx, col_m].set(p_m).at[row_idx, col_m - 1].set(p_d)
-            sum_val = jnp.sum(Q_bond * jnp.exp(-x_arr * dt_i))
+            
+            # Use bond-specific x_arr
+            sum_val = jnp.sum(Q_bond * jnp.exp(-x_arr_bond * dt_i))
             alpha_i = (1.0 / dt_i) * jnp.log(sum_val / df_target_next)
-            Q_disc = Q_bond * jnp.exp(-(x_arr + alpha_i) * dt_i)
+            Q_disc = Q_bond * jnp.exp(-(x_arr_bond + alpha_i) * dt_i)
             Q_next = P.T @ Q_disc
             return Q_next, (alpha_i, P)
 
         Q_next, (alpha_i_vec, P_matrices) = jax.vmap(get_prob_and_alpha)(
-            a_scenarios, sigma_scenarios, df_target_next_vec, Q_curr
+            a_scenarios, sigma_scenarios, dx_scenarios, x_arr_scenarios, df_target_next_vec, Q_curr
         )
         return Q_next, (alpha_i_vec, P_matrices)
 
@@ -48,7 +51,6 @@ def hw_tree_jax_portfolio(
         forward_step, Q_0, (dt_grid, df_target_grids.T)
     )
 
-    # Pre-calculate mapping indices for alpha expansion
     mapping_indices = jnp.repeat(jnp.arange(N_scenarios), scenario_block_sizes_arr, total_repeat_length=N_bonds)
 
     # --- BACKWARD PRICING (Block-Vectorized) ---
@@ -59,22 +61,21 @@ def hw_tree_jax_portfolio(
         V_next, step_idx = carry
         dt_i, pre_i, post_i, alpha_scenarios_i, P_scenarios_i = step_data
         
-        # 1. Block-based matmul (BLAS3)
         V_curr = jnp.zeros_like(V_next)
         for s_idx in range(len(scenario_block_sizes)):
-            # Since scenario_block_sizes is static, we can use standard slicing
             start = int(np.sum(scenario_block_sizes[:s_idx]))
             size = int(scenario_block_sizes[s_idx])
             V_block = V_next[start : start + size]
             V_curr_block = V_block @ P_scenarios_i[s_idx].T
+            
+            # Apply discounting using scenario-specific x_arr
+            alpha_s = alpha_scenarios_i[s_idx]
+            r_s = x_arr_scenarios[s_idx] + alpha_s
+            V_curr_block = V_curr_block * jnp.exp(-r_s * dt_i)
+            
             V_curr = V_curr.at[start : start + size].set(V_curr_block)
 
-        # 2. Expand alpha and apply discounting
-        alpha_bonds_i = alpha_scenarios_i[mapping_indices]
-        r_current = x_arr[None, :] + alpha_bonds_i[:, None]
-        V_curr = V_curr * jnp.exp(-r_current * dt_i)
-        
-        # 3. Adjustments
+        # Apply bond-specific adjustments
         V_curr = V_curr + pre_i[:, None]
         V_curr = jnp.minimum(V_curr, call_grids_rev[step_idx][:, None])
         V_curr = V_curr + post_i[:, None]

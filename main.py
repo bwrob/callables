@@ -28,7 +28,7 @@ def run_benchmark(config_path: str = "configs/default_config.json"):
     console.print(f"[bold blue]--- Generating Randomized Portfolio of {config.portfolio.n_bonds:,} Bonds ---[/bold blue]")
     console.print(f"Explicit Scenarios: [yellow]{', '.join([s['name'] for s in scenarios])}[/yellow]")
     
-    bonds = generate_random_portfolio(config.portfolio, calc_date, calendar, day_count, scenarios)
+    bonds = generate_random_portfolio(config.portfolio, calc_date, calendar, day_count, scenarios, ql_steps=config.engine.jax_target_steps)
 
     console.print("[bold blue]--- Extracting Snapped Grids (Scenario-Optimized) ---[/bold blue]")
     t0 = time.perf_counter()
@@ -48,7 +48,14 @@ def run_benchmark(config_path: str = "configs/default_config.json"):
     post_cpn_j = jnp.array(post_cpn_np)
     call_j = jnp.array(call_np)
 
-    J = int(math.ceil(0.184 / (np.mean(a_scenarios) * np.mean(dt_np))))
+    # Calculate J per scenario and pick the max to satisfy all
+    J_scenarios = [int(math.ceil(0.184 / (s["a"] * np.mean(dt_np)))) for s in scenarios]
+    J = max(J_scenarios)
+    # Challenger Fix: High-density trees (J > 200) often lead to numerical instability 
+    # and underflow in the forward pass when sigma is small.
+    J = max(50, min(J, 200))
+
+    console.print(f"Engine: [yellow]{config.engine.jax_target_steps}[/yellow] Steps, J=[yellow]{J}[/yellow] (Nodes: {2*J+1})")
 
     console.print("\n[bold green]--- Pricing Portfolio ---[/bold green]")
     

@@ -11,25 +11,25 @@ def get_ql_frequency(freq: Frequency):
         return ql.Quarterly
     return ql.Annual
 
-def generate_random_portfolio(config: PortfolioConfig, calc_date: ql.Date, calendar, day_count, scenarios):
+def generate_random_portfolio(config: PortfolioConfig, calc_date: ql.Date, calendar, day_count, scenarios, ql_steps=200):
     random.seed(config.seed)
     bonds = []
 
     frequencies = [get_ql_frequency(f) for f in config.frequencies]
 
     for _ in range(config.n_bonds):
-        # Pick random scenario from the explicit list
         scenario = random.choice(scenarios)
-
-        # Setup QL Engine for this bond
         hw_ql_model = ql.HullWhite(scenario["curve"], scenario["a"], float(scenario["sigma"]))
-        engine = ql.TreeCallableFixedRateBondEngine(hw_ql_model, 200)
+        
+        # Use provided ql_steps for the tree engine
+        engine = ql.TreeCallableFixedRateBondEngine(hw_ql_model, ql_steps)
 
-        issue_date = calc_date - ql.Period(random.randint(0, 365), ql.Days)
-        maturity_date = calc_date + ql.Period(random.randint(5 * 365, 10 * 365), ql.Days)
+        issue_date = calc_date - ql.Period(random.randint(0, 10), ql.Years)
+        # Pathological: 50 to 100 year maturities
+        maturity_date = calc_date + ql.Period(random.randint(50, 100), ql.Years)
 
-        # Pathological: Massive coupons to amplify the error
-        coupon_rate = random.uniform(0.15, 0.30)
+        # Pathological: High yield vs Zero
+        coupon_rate = random.choice([0.0, 0.12])
         freq = ql.Annual
 
         schedule = ql.Schedule(
@@ -44,14 +44,15 @@ def generate_random_portfolio(config: PortfolioConfig, calc_date: ql.Date, calen
         )
 
         call_schedule = ql.CallabilitySchedule()
-        call_strike = random.uniform(100.0, 102.0)
+        # Pathological: Deep In-The-Money calls to force early exercise logic
+        call_strike = 80.0 
 
-        # Pathological: Call exactly 1 to 3 days BEFORE the massive coupon
         for j in range(1, len(schedule) - 1):
             coupon_date = schedule[j]
-            call_date = calendar.advance(coupon_date, -random.randint(1, 3), ql.Days)
+            # Snap calls to coupons to reuse the previous Nightmare logic
+            call_date = calendar.advance(coupon_date, -2, ql.Days)
 
-            if call_date > calc_date:
+            if call_date > calc_date and random.random() < 0.5:
                 call_schedule.append(
                     ql.Callability(
                         ql.BondPrice(float(call_strike), ql.BondPrice.Clean),
@@ -73,11 +74,9 @@ def generate_random_portfolio(config: PortfolioConfig, calc_date: ql.Date, calen
         )
         bond.setPricingEngine(engine)
 
-        # Store metadata for JAX engine
         bond.market_curve = scenario["curve"]
         bond.hw_a = scenario["a"]
         bond.hw_sigma = scenario["sigma"]
 
         bonds.append(bond)
-
     return bonds
