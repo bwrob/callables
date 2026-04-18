@@ -1,0 +1,38 @@
+{
+    "market": {
+        "calc_date": "2026-01-01",
+        "scenarios": [
+            {
+                "name": "Normal",
+                "a": 0.05,
+                "sigma": 0.015,
+                "pillars": ["1M", "1Y", "5Y", "10Y", "30Y"],
+                "rates": [0.03, 0.035, 0.04, 0.045, 0.05]
+            },
+            {
+                "name": "High Vol",
+                "a": 0.15,
+                "sigma": 0.035,
+                "pillars": ["1M", "1Y", "5Y", "10Y", "30Y"],
+                "rates": [0.04, 0.042, 0.045, 0.048, 0.052]
+            },
+            {
+                "name": "Low Rate / Monotonic",
+                "a": 0.01,
+                "sigma": 0.005,
+                "pillars": ["1M", "1Y", "10Y", "30Y"],
+                "rates": [0.01, 0.012, 0.015, 0.02]
+            }
+        ]
+    },
+    "portfolio": {
+        "n_bonds": 1000,
+        "seed": 42,
+        "frequencies": ["Annual", "Semiannual", "Quarterly"]
+    },
+    "engine": {
+        "jax_target_steps": 720,
+        "ql_tree_steps": 200,
+        "enable_x64": true
+    }
+}
